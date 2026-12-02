@@ -19,15 +19,16 @@ const
 
 type
   TTextBuffer = array[0..PEEK_SIZE * 2 - 1] of Byte;
+  TPeekBuffer = array[0..PEEK_SIZE - 1] of Byte;
 
 function ReadHead(const FileToLoad: PWideChar; out AText: UnicodeString): Boolean;
 var
   AFile: THandle;
-  ABuffer: TTextBuffer;
+  ARaw: TPeekBuffer;      { bytes as read from disk }
+  AConverted: TTextBuffer; { same bytes with bare LF expanded to CRLF }
   BytesRead: DWORD;
-  I, OutLen: Integer;
+  I, InLen, OutLen, Src, Dst, SeqLen, CountBareLF: Integer;
   WideLen: Integer;
-  NeedsConvert: Boolean;
 begin
   Result := False;
   AText := '';
@@ -36,57 +37,79 @@ begin
                        nil, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, 0);
   if AFile = INVALID_HANDLE_VALUE then Exit;
   try
-    if not ReadFile(AFile, ABuffer, PEEK_SIZE, BytesRead, nil) then Exit;
+    if not ReadFile(AFile, ARaw, PEEK_SIZE, BytesRead, nil) then Exit;
   finally
     CloseHandle(AFile);
   end;
 
   if BytesRead = 0 then Exit;
 
-  { Windows edit controls expect CRLF line breaks. Convert bare LF to CRLF
-    before decoding so LF-only text files are displayed with line breaks.
-    Use a temporary buffer when at least one bare LF is present. }
-  NeedsConvert := False;
-  for I := 0 to Integer(BytesRead) - 1 do
+  { Drop a trailing partial UTF-8 sequence. MultiByteToWideChar fails on the
+    whole buffer when the last character is cut in half, which would leave the
+    preview empty instead of showing the first PEEK_SIZE bytes. }
+  InLen := Integer(BytesRead);
+  if InLen >= 4 then
   begin
-    if (ABuffer[I] = 10) and                  // LF
-       ((I = 0) or (ABuffer[I - 1] <> 13)) then // not already CRLF
+    for I := 1 to 3 do
     begin
-      NeedsConvert := True;
-      Break;
+      if (ARaw[InLen - I] and $C0) = $80 then
+        Continue;                   // continuation byte, keep walking back
+      if (ARaw[InLen - I] and $80) = 0 then
+        SeqLen := 1
+      else if (ARaw[InLen - I] and $E0) = $C0 then
+        SeqLen := 2
+      else if (ARaw[InLen - I] and $F0) = $E0 then
+        SeqLen := 3
+      else
+        SeqLen := 4;
+      if SeqLen > I then
+        Dec(InLen, I);              // sequence incomplete: cut it off
+      Break;                        // leading byte found, stop looking
     end;
   end;
 
-  OutLen := Integer(BytesRead);
-  if NeedsConvert then
+  { Windows edit controls expect CRLF line breaks. Convert bare LF to CRLF
+    before decoding so LF-only text files are displayed with line breaks. }
+  CountBareLF := 0;
+  for I := 0 to InLen - 1 do
+    if (ARaw[I] = 10) and ((I = 0) or (ARaw[I - 1] <> 13)) then
+      Inc(CountBareLF);
+
+  if CountBareLF = 0 then
   begin
-    { Expand from the end so reading ABuffer[I - 1] still sees the original
-      byte, not a byte already shifted by an earlier conversion. }
-    I := Integer(BytesRead) - 1;
-    OutLen := Integer(BytesRead) - 1;
-    while I >= 0 do
+    OutLen := InLen;
+    Move(ARaw[0], AConverted[0], OutLen);
+  end
+  else
+  begin
+    OutLen := InLen + CountBareLF;
+    { Fill back to front so every source byte is still unread when it is
+      copied, even though the destination grows. }
+    Src := InLen - 1;
+    Dst := OutLen - 1;
+    while Src >= 0 do
     begin
-      if (ABuffer[I] = 10) and
-         ((I = 0) or (ABuffer[I - 1] <> 13)) then
+      if (ARaw[Src] = 10) and ((Src = 0) or (ARaw[Src - 1] <> 13)) then
       begin
-        ABuffer[OutLen] := 10;
-        Dec(OutLen);
-        ABuffer[OutLen] := 13;
-        Inc(OutLen);
+        AConverted[Dst] := 10;
+        Dec(Dst);
+        AConverted[Dst] := 13;
+        Dec(Dst);
       end
       else
-        ABuffer[OutLen] := ABuffer[I];
-      Dec(OutLen);
-      Dec(I);
+      begin
+        AConverted[Dst] := ARaw[Src];
+        Dec(Dst);
+      end;
+      Dec(Src);
     end;
-    OutLen := Integer(BytesRead) * 2 - OutLen - 1;
   end;
 
-  WideLen := MultiByteToWideChar(CP_UTF8, 0, @ABuffer, OutLen, nil, 0);
+  WideLen := MultiByteToWideChar(CP_UTF8, 0, @AConverted, OutLen, nil, 0);
   if WideLen <= 0 then Exit;
 
   SetLength(AText, WideLen);
-  if MultiByteToWideChar(CP_UTF8, 0, @ABuffer, OutLen,
+  if MultiByteToWideChar(CP_UTF8, 0, @AConverted, OutLen,
                          PWideChar(AText), WideLen) <= 0 then
   begin
     AText := '';
